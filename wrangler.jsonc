@@ -8,6 +8,12 @@
     "observability": {
         "enabled": true
     },
+    "routes": [
+        {
+            "pattern": "bark.galaxyflip.qzz.io",
+            "custom_domain": true
+        }
+    ],
     "d1_databases": [
         {
             "binding": "database",
