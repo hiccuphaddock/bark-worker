@@ -1,7 +1,7 @@
 {
     "name": "bark-worker",
     "main": "main.js",
-    "compatibility_date": "2025-03-01",
+    "compatibility_date": "2026-03-01",
     "compatibility_flags": [
         "nodejs_compat"
     ],
@@ -14,5 +14,13 @@
             "database_name": "database-bark",
             "database_id": "ea9873c9-af17-4f9b-9388-f75417dcaefc"
         }
-    ]
+    ],
+    "keep_vars": true,
+    "vars": {
+        "ALLOW_NEW_DEVICE": "true",
+        "ALLOW_QUERY_NUMS": "true",
+        "ROOT_PATH": "/",
+        // "DATABASE_INITIALIZED_FLAG": "true",
+        // "BASIC_AUTH": "",
+    }
 }

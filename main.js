@@ -4,48 +4,88 @@ export default {
     }
 }
 
-// 是否允许新建设备
-const isAllowNewDevice = true
-// 是否允许查询设备数量
-const isAllowQueryNums = true
-// 根路径
-const rootPath = '/'
-// BasicAuth username:password
-const basicAuth = ''
-
 async function handleRequest(request, env, ctx) {
-    const {searchParams, pathname} = new URL(request.url)
-    const handler = new Handler(env)
-    const realPathname = pathname.replace((new RegExp('^' + rootPath.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, "\\$&"))), '/')
+    const allowNewDevice = env.ALLOW_NEW_DEVICE !== undefined ? (env.ALLOW_NEW_DEVICE === 'false' ? false : Boolean(env.ALLOW_NEW_DEVICE)) : true
+    const allowQueryNums = env.ALLOW_QUERY_NUMS !== undefined ? (env.ALLOW_QUERY_NUMS === 'false' ? false : Boolean(env.ALLOW_QUERY_NUMS)) : true
+    const rootPath = env.ROOT_PATH || '/'
+    const basicAuth = env.BASIC_AUTH
+
+    const db = new Database(env)
+    ctx.waitUntil(db.cleanupExpiredSessions())
+
+    const { searchParams, pathname } = new URL(request.url)
+    const handler = new Handler(db, { allowNewDevice, allowQueryNums })
+    const realPathname = pathname.replace((new RegExp('^' + rootPath.replace(/[-[\]{}()*+?.,\\^$|#\s]/g, '\\$&'))), '/')
 
     switch (realPathname) {
-        case "/register": {
-            return handler.register(searchParams)
-        }
-        case "/ping": {
-            return handler.ping(searchParams)
-        }
-        case "/healthz": {
-            return handler.healthz(searchParams)
-        }
-        case "/info": {
-            if (!util.validateBasicAuth(request)) {
-                return new Response('Unauthorized', {
-                    status: 401,
+        case '/register': {
+            const contentType = request.headers.get('content-type') || ''
+            let requestBody = {}
+            
+            try {
+                if (contentType.includes('application/json')) {
+                    const body = await request.json()
+                    Object.keys(body).forEach(key => { requestBody[key.toLowerCase()] = body[key] })
+                } else if (contentType.includes('application/x-www-form-urlencoded')) {
+                    const formData = await request.formData()
+                    formData.forEach((value, key) => { requestBody[key.toLowerCase()] = value })
+                } else {
+                    searchParams.forEach((value, key) => { requestBody[key.toLowerCase()] = value })
+                }
+            } catch (error) {
+                return new Response(JSON.stringify({
+                    'code': 400,
+                    'message': `request bind failed: ${error}`,
+                    'timestamp': util.getTimestamp(),
+                }), {
+                    status: 400,
                     headers: {
-                        'content-type': 'text/plain',
-                        'WWW-Authenticate': 'Basic',
+                        'content-type': 'application/json',
                     }
                 })
             }
 
+            return handler.register(requestBody)
+        }
+        case '/ping': {
+            return handler.ping(searchParams)
+        }
+        case '/healthz': {
+            return handler.healthz(searchParams)
+        }
+        case '/info': {
+            if (!util.validateBasicAuth(request, basicAuth)) {
+                return new Response('Unauthorized', {
+                    status: 401,
+                    headers: {
+                        'content-type': 'text/plain',
+                        'WWW-Authenticate': 'Basic realm="Bark"',
+                    }
+                })
+            }
             return handler.info(searchParams)
+        }
+        case '/mcp': {
+            if (!util.validateBasicAuth(request, basicAuth)) {
+                return new Response('Unauthorized', {
+                    status: 401,
+                    headers: {
+                        'content-type': 'text/plain',
+                        'WWW-Authenticate': 'Basic realm="Bark"',
+                    }
+                })
+            }
+            return handler.mcp(request, undefined)
         }
         default: {
             const pathParts = realPathname.split('/')
 
             if (pathParts[1]) {
-                if (!util.validateBasicAuth(request)) {
+                if (pathParts[1] === 'register') {
+                    return handler.registerCheck(pathParts[2])
+                }
+
+                if (!util.validateBasicAuth(request, basicAuth)) {
                     return new Response('Unauthorized', {
                         status: 401,
                         headers: {
@@ -55,17 +95,55 @@ async function handleRequest(request, env, ctx) {
                     })
                 }
 
-                const contentType = request.headers.get('content-type')
+                if (pathParts[1] === 'mcp') {
+                    return handler.mcp(request, pathParts[2])
+                }
+
+                const contentType = request.headers.get('content-type') || ''
                 let requestBody = {}
 
                 try {
-                    if (contentType && contentType.includes('application/json')) {
+                    if (contentType.includes('application/json')) {
                         requestBody = await request.json()
-                    }else if (contentType && contentType.includes('application/x-www-form-urlencoded')){
+
+                        requestBody = Object.keys(requestBody).reduce((obj, key) => {
+                            obj[key.toLowerCase()] = requestBody[key]
+                            return obj
+                        }, {})
+                    } else if (contentType.includes('application/x-www-form-urlencoded')) {
                         const formData = await request.formData()
-                        formData.forEach((value, key) => {requestBody[key] = value})
-                    }else{
-                        searchParams.forEach((value, key) => {requestBody[key] = value})
+                        formData.forEach((value, key) => { requestBody[key.toLowerCase()] = value })
+
+                        try {
+                            if (requestBody.title) {
+                                requestBody.title = decodeURIComponent(requestBody.title.replaceAll('\+', '%20'))
+                            }
+
+                            if (requestBody.subtitle) {
+                                requestBody.subtitle = decodeURIComponent(requestBody.subtitle.replaceAll('\+', '%20'))
+                            }
+
+                            if (requestBody.body) {
+                                requestBody.body = decodeURIComponent(requestBody.body.replaceAll('\+', '%20'))
+                            }
+
+                            if (requestBody.markdown) {
+                                requestBody.markdown = decodeURIComponent(requestBody.markdown.replaceAll('\+', '%20'))
+                            }
+                        } catch (error) {
+                            return new Response(JSON.stringify({
+                                'code': 500,
+                                'message': `url path parse failed: ${error}`,
+                                'timestamp': util.getTimestamp(),
+                            }), {
+                                status: 500,
+                                headers: {
+                                    'content-type': 'application/json',
+                                }
+                            })
+                        }
+                    } else {
+                        searchParams.forEach((value, key) => { requestBody[key.toLowerCase()] = value })
 
                         if (pathParts.length === 3) {
                             requestBody.body = pathParts[2]
@@ -88,13 +166,42 @@ async function handleRequest(request, env, ctx) {
                                 }
                             })
                         }
+
+                        try {
+                            if (requestBody.title) {
+                                requestBody.title = decodeURIComponent(requestBody.title.replaceAll('\+', '%20'))
+                            }
+
+                            if (requestBody.subtitle) {
+                                requestBody.subtitle = decodeURIComponent(requestBody.subtitle.replaceAll('\+', '%20'))
+                            }
+
+                            if (requestBody.body) {
+                                requestBody.body = decodeURIComponent(requestBody.body.replaceAll('\+', '%20'))
+                            }
+
+                            if (requestBody.markdown) {
+                                requestBody.markdown = decodeURIComponent(requestBody.markdown.replaceAll('\+', '%20'))
+                            }
+                        } catch (error) {
+                            return new Response(JSON.stringify({
+                                'code': 500,
+                                'message': `url path parse failed: ${error}`,
+                                'timestamp': util.getTimestamp(),
+                            }), {
+                                status: 500,
+                                headers: {
+                                    'content-type': 'application/json',
+                                }
+                            })
+                        }
                     }
 
                     if (requestBody.device_keys && typeof requestBody.device_keys === 'string') {
                         if (requestBody.device_keys.startsWith('[') || requestBody.device_keys.endsWith(']')) {
                             requestBody.device_keys = JSON.parse(requestBody.device_keys)
                         } else {
-                            requestBody.device_keys = (decodeURIComponent(requestBody.device_keys).trim()).split(',').map(item => item.replace(/"/g, '').trim())
+                            requestBody.device_keys = (decodeURIComponent(requestBody.device_keys).trim()).split(',').map(item => item.replace(/['"]/g, '').trim())
                         }
 
                         if (typeof requestBody.device_keys === 'string') {
@@ -127,7 +234,7 @@ async function handleRequest(request, env, ctx) {
                                 }
                             }
 
-                            const response = await handler.push({...requestBody, device_key})
+                            const response = await handler.push({ ...requestBody, device_key })
                             const responseBody = await response.json()
                             return {
                                 code: response.status,
@@ -164,6 +271,15 @@ async function handleRequest(request, env, ctx) {
                 return handler.push(requestBody)
             }
 
+            if (realPathname === '/') {
+                return new Response('ok', {
+                    status: 200,
+                    headers: {
+                        'content-type': 'text/plain',
+                    }
+                })
+            }
+
             return new Response(JSON.stringify({
                 'code': 404,
                 'message': `Cannot ${request.method} ${realPathname}`,
@@ -179,17 +295,18 @@ async function handleRequest(request, env, ctx) {
 }
 
 class Handler {
-    constructor(env) {
-        this.version = "v2.1.6"
-        this.build = "2025-06-12 18:53:37"
-        this.arch = "js"
-        this.commit = "a7d670448c33cc42ebee558e4db3444e9d69aa7c"
-
-        const db = new Database(env)
+    constructor(db, options) {
+        this.version = 'v2.3.6'
+        this.build = '2026-11-29 00:25:39'
+        this.arch = 'js'
+        this.commit = '1708a0ff9a1153c5570402970f4373ae938f700b'
+        this.allowNewDevice = options.allowNewDevice
+        this.allowQueryNums = options.allowQueryNums
 
         this.register = async (parameters) => {
-            const deviceToken = parameters.get('devicetoken')
-            let key = parameters.get('key')
+            const deviceToken = parameters.device_token || parameters.devicetoken
+            let key = parameters.device_key || parameters.key
+            const deviceType = (parameters.device_type || 'ios').toLowerCase()
 
             if (!deviceToken) {
                 return new Response(JSON.stringify({
@@ -204,13 +321,39 @@ class Handler {
                 })
             }
 
-            if (!(key && await db.deviceTokenByKey(key))){
-                if (isAllowNewDevice) {
+            if (deviceToken.length > 160) {
+                return new Response(JSON.stringify({
+                    'code': 400,
+                    'message': 'device token is invalid',
+                    'timestamp': util.getTimestamp(),
+                }), {
+                    status: 400,
+                    headers: {
+                        'content-type': 'application/json',
+                    }
+                })
+            }
+
+            if (deviceType !== 'ios' && deviceType !== 'watchos') {
+                return new Response(JSON.stringify({
+                    'code': 400,
+                    'message': `invalid device type: ${parameters.device_type}`,
+                    'timestamp': util.getTimestamp(),
+                }), {
+                    status: 400,
+                    headers: {
+                        'content-type': 'application/json'
+                    }
+                })
+            }
+
+            if (!(key && await db.deviceTokenByKey(key) != undefined)) {
+                if (this.allowNewDevice) {
                     key = await util.newShortUUID()
                 } else {
                     return new Response(JSON.stringify({
                         'code': 500,
-                        'message': "device registration failed: register disabled",
+                        'message': 'device registration failed: register disabled',
                     }), {
                         status: 500,
                         headers: {
@@ -220,7 +363,7 @@ class Handler {
                 }
             }
 
-            await db.saveDeviceTokenByKey(key, deviceToken)
+            await db.saveDeviceTokenByKey(key, deviceToken, deviceType)
 
             return new Response(JSON.stringify({
                 'code': 200,
@@ -230,12 +373,65 @@ class Handler {
                     'key': key,
                     'device_key': key,
                     'device_token': deviceToken,
+                    'device_type': deviceType,
                 },
             }), {
                 status: 200,
                 headers: {
                     'content-type': 'application/json',
                 }
+            })
+        }
+
+        this.registerCheck = async (parameters) => {
+            if (!parameters) {
+                return new Response(JSON.stringify({
+                    'code': 400,
+                    'message': 'device key is empty',
+                    'timestamp': util.getTimestamp(),
+                }), {
+                    status: 400,
+                    headers: {
+                        'content-type': 'application/json'
+                    }
+                })
+            }
+
+            const deviceInfo = await db.deviceTokenByKey(parameters)
+            
+            if (deviceInfo === undefined) {
+                return new Response(JSON.stringify({
+                    'code': 400,
+                    'message': `failed to get [${parameters}] device token from database`,
+                    'timestamp': util.getTimestamp(),
+                }), {
+                    status: 400,
+                    headers: {
+                        'content-type': 'application/json',
+                    }
+                })
+            }
+
+            if (!deviceInfo.token) {
+                return new Response(JSON.stringify({
+                    'code': 400,
+                    'message': 'device token invalid',
+                    'timestamp': util.getTimestamp(),
+                }), {
+                    status: 400,
+                    headers: {
+                        'content-type': 'application/json',
+                    }
+                })
+            }
+
+            return new Response(JSON.stringify({
+                'code': 200,
+                'message': 'success',
+                'timestamp': util.getTimestamp(),
+            }), {
+                status: 200,
+                headers: { 'content-type': 'application/json' }
             })
         }
 
@@ -253,7 +449,7 @@ class Handler {
         }
 
         this.healthz = async (parameters) => {
-            return new Response("ok", {
+            return new Response('ok', {
                 status: 200,
                 headers: {
                     'content-type': 'text/plain',
@@ -262,7 +458,7 @@ class Handler {
         }
 
         this.info = async (parameters) => {
-            if (isAllowQueryNums) {
+            if (this.allowQueryNums) {
                 this.devices = await db.countAll()
             }
 
@@ -281,9 +477,9 @@ class Handler {
         }
 
         this.push = async (parameters) => {
-            const deviceToken = await db.deviceTokenByKey(parameters.device_key)
+            const deviceInfo = await db.deviceTokenByKey(parameters.device_key)
 
-            if (!deviceToken) {
+            if (deviceInfo === undefined) {
                 return new Response(JSON.stringify({
                     'code': 400,
                     'message': `failed to get device token: failed to get [${parameters.device_key}] device token from database`,
@@ -296,38 +492,22 @@ class Handler {
                 })
             }
 
-            let title = parameters.title || undefined
-            let subtitle = parameters.subtitle || undefined
-            let body = parameters.body || undefined
-
-            try {
-                if (title) {
-                    title = decodeURIComponent(title.replaceAll("\\+","%20"))
-                }
-                
-                if (subtitle) {
-                    subtitle = decodeURIComponent(subtitle.replaceAll("\\+","%20"))
-                }
-                
-                if (body) {
-                    body = decodeURIComponent(body.replaceAll("\\+","%20"))
-                }
-            } catch (error) {
+            if (!deviceInfo.token) {
                 return new Response(JSON.stringify({
-                    'code': 500,
-                    'meaasge': `url path parse failed: ${error}`,
+                    'code': 400,
+                    'message': 'failed to get device token: device token invalid',
                     'timestamp': util.getTimestamp(),
                 }), {
-                    status: 500,
+                    status: 400,
                     headers: {
                         'content-type': 'application/json',
                     }
                 })
             }
 
-            if (!title && !subtitle && !body) {
-                body = 'Empty message'
-            }
+            const title = parameters.title || undefined
+            const subtitle = parameters.subtitle || undefined
+            const body = parameters.body || undefined
 
             let sound = parameters.sound || undefined
             if (sound) {
@@ -339,9 +519,8 @@ class Handler {
             }
 
             const group = parameters.group || undefined
-            
             const call = parameters.call || undefined
-            const isArchive = parameters.isArchive || undefined
+            const isArchive = parameters.isarchive || undefined
             const icon = parameters.icon || undefined
             const ciphertext = parameters.ciphertext || undefined
             const level = parameters.level || undefined
@@ -349,18 +528,25 @@ class Handler {
             const url = parameters.url || undefined
             const image = parameters.image || undefined
             const copy = parameters.copy || undefined
-            const badge = parameters.badge || undefined
-            const autoCopy = parameters.autoCopy || undefined
+            const badge = parameters.badge?.toString()
+            const autoCopy = parameters.autocopy || undefined
             const action = parameters.action || undefined
             const iv = parameters.iv || undefined
+            const id = parameters.id || undefined
+            const _delete = parameters.delete || undefined
+            const markdown = parameters.markdown || undefined
+            const ttl = parameters.ttl || undefined
 
             // https://developer.apple.com/documentation/usernotifications/generating-a-remote-notification
             const aps = {
-                'aps': {
+                'aps': (_delete) ? {
+                    'content-available': 1,
+                    'mutable-content': 1,
+                } : {
                     'alert': {
                         'title': title,
                         'subtitle': subtitle,
-                        'body': body,
+                        'body': (!title && !subtitle && !body) ? 'Empty Message' : body,
                         'launch-image': undefined,
                         'title-loc-key': undefined,
                         'title-loc-args': undefined,
@@ -402,10 +588,24 @@ class Handler {
                 'action': action,
                 'iv': iv,
                 'image': image,
+                'id': id,
+                'delete': _delete,
+                'markdown': markdown,
+                'ttl': ttl,
             }
 
             const apns = new APNs(db)
-            const response = await apns.push(deviceToken, aps)
+
+            const headers = {
+                'apns-topic':  (deviceInfo.type === 'watchos') ? apns.WATCH_TOPIC : apns.TOPIC,
+                'apns-id': undefined,
+                'apns-collapse-id': id,
+                'apns-priority': undefined,
+                'apns-expiration': undefined,
+                'apns-push-type': (_delete) ? 'background' : 'alert',
+            }
+            
+            const response = await apns.push(deviceInfo.token, headers, aps)
 
             if (response.status === 200) {
                 return new Response(JSON.stringify({
@@ -421,11 +621,15 @@ class Handler {
             } else {
                 let message
                 const responseText = await response.text()
-                
+
                 try {
                     message = JSON.parse(responseText).reason
                 } catch (err) {
                     message = responseText
+                }
+
+                if ((response.status === 410) || ((response.status === 400) && (message.includes('BadDeviceToken')))) {
+                    await db.saveDeviceTokenByKey(parameters.device_key, '', deviceInfo.type)
                 }
 
                 return new Response(JSON.stringify({
@@ -440,11 +644,317 @@ class Handler {
                 })
             }
         }
+
+        this.mcp = async (request, deviceKey) => {
+            if (request.method === 'DELETE') {
+                const sessionId = request.headers.get('mcp-session-id')
+                if (sessionId) {
+                    await db.deleteSessionBySessionID(sessionId)
+                }
+                return new Response(null, {
+                    status: 200
+                })
+            }
+
+            if (request.method !== 'POST') {
+                return new Response(JSON.stringify({
+                    'jsonrpc': '2.0',
+                    'id': null,
+                    'error': {
+                        'code': -32700,
+                        'message': 'Method not allowed',
+                    }
+                }), {
+                    status: 200,
+                    headers: {
+                        'content-type': 'application/json',
+                    }
+                })
+            }
+
+            let body = {}
+            try {
+                body = await request.json()
+            } catch (err) {
+                return new Response(JSON.stringify({
+                    'jsonrpc': '2.0',
+                    'id': null,
+                    'error': {
+                        'code': -32700,
+                        'message': 'request body is not valid json',
+                    }
+                }), {
+                    status: 200,
+                    headers: {
+                        'content-type': 'application/json',
+                    }
+                })
+            }
+
+            const {
+                jsonrpc,
+                id,
+                method,
+                params,
+            } = body
+
+            if (jsonrpc !== '2.0') {
+                return new Response(JSON.stringify({
+                    'jsonrpc': '2.0',
+                    'id': id || null,
+                    'error': {
+                        'code': -32600,
+                        'message': 'Invalid Request',
+                    }
+                }), {
+                    status: 200,
+                    headers: {
+                        'content-type': 'application/json',
+                    }
+                })
+            }
+
+            switch (method) {
+                case 'initialize': {
+                    const sessionId = await util.newMCPSessionUUID()
+                    await db.saveSessionBySessionID(sessionId, deviceKey, true, null)
+
+                    return new Response(JSON.stringify({
+                        'jsonrpc': '2.0',
+                        'id': id,
+                        'result': {
+                            'protocolVersion': '2025-03-26',
+                            'capabilities': {
+                                'tools': {
+                                    'listChanged': true,
+                                },
+                            },
+                            'serverInfo': {
+                               'name': deviceKey ? 'Bark MCP Server (Specific)' : 'Bark MCP Server',
+                                'version': this.version,
+                            },
+                        }
+                    }), {
+                        status: 200,
+                        headers: {
+                            'content-type': 'application/json',
+                            'mcp-session-id': sessionId,
+                        }
+                    })
+                }
+                case 'notifications/initialized': {
+                    const sessionId = request.headers.get('mcp-session-id')
+                    const session = await db.sessionBySessionID(sessionId)
+                    
+                    if (!session) {
+                        return new Response(null, {
+                            status: 400
+                        })
+                    }
+                    
+                    await db.saveSessionBySessionID(session.id, session.device_key, true, undefined)
+
+                    return new Response(null, {
+                        status: 202
+                    })
+                }
+                case 'tools/list': {
+                    const sessionId = request.headers.get('mcp-session-id')
+                    const session = await db.sessionBySessionID(sessionId)
+                    
+                    if (!session) {
+                        return new Response('Invalid session ID', {
+                            status: 400,
+                            headers: {
+                                'content-type': 'text/plain',
+                            }
+                        })
+                    }
+
+                    await db.saveSessionBySessionID(session.id, session.device_key, true, undefined)
+
+                    const sessionDeviceKey = session.device_key
+                    const required = sessionDeviceKey ? [] : ['device_key']
+
+                    const properties = {
+                        'title':        { 'type': 'string', 'description': 'Notification title' },
+                        'subtitle':     { 'type': 'string', 'description': 'Notification subtitle' },
+                        'body':         { 'type': 'string', 'description': 'Notification content' },
+                        'markdown':     { 'type': 'string', 'description': 'Markdown content, overrides body' },
+                        'level':        { 'type': 'string', 'description': 'Notification level', 'enum': ['critical', 'active', 'timeSensitive', 'passive'] },
+                        'volume':       { 'type': 'number', 'description': 'Alert volume (0–10)', 'minimum': 0, 'maximum': 10, 'default': 5 },
+                        'badge':        { 'type': 'number', 'description': 'Badge number' },
+                        'call':         { 'type': 'string', 'description': "Set to '1' to repeat ringtone" },
+                        'sound':        { 'type': 'string', 'description': 'Notification sound name' },
+                        'icon':         { 'type': 'string', 'description': 'Notification icon URL' },
+                        'image':        { 'type': 'string', 'description': 'Notification image URL' },
+                        'group':        { 'type': 'string', 'description': 'Notification group' },
+                        'isArchive':    { 'type': 'string', 'description': "Set to '1' to archive, other value to skip" },
+                        'ttl':          { 'type': 'number', 'description': 'Time to live in seconds for archived messages; expired items are automatically deleted' },
+                        'url':          { 'type': 'string', 'description': 'Click action URL' },
+                        'copy':         { 'type': 'string', 'description': 'Text to copy on copy action' },
+                        'device_key': sessionDeviceKey ? undefined : { 'type': 'string', 'description': 'Device key' },
+                    }
+
+                    return new Response(JSON.stringify({
+                        'jsonrpc': '2.0',
+                        'id': id,
+                        'result': {
+                            'tools': [
+                                {   
+                                    'annotations': {
+                                        'readOnlyHint': false,
+                                        'destructiveHint': true,
+                                        'idempotentHint': false,
+                                        'openWorldHint': true
+                                    },
+                                    'name': 'notify',
+                                    'description': 'Send a notification to a device via Bark',
+                                    'inputSchema': {
+                                        'type': 'object',
+                                        'properties': properties,
+                                        ...(required.length > 0 ? { required } : {})
+                                    },
+                                },
+                            ]
+                        }
+                    }), {
+                        status: 200,
+                        headers: {
+                            'content-type': 'application/json',
+                        }
+                    })
+                }
+                case 'tools/call': {
+                    const sessionId = request.headers.get('mcp-session-id')
+                    const session = await db.sessionBySessionID(sessionId)
+                    
+                    if (!session) {
+                        return new Response('Invalid session ID', {
+                            status: 400,
+                            headers: {
+                                'content-type': 'text/plain',
+                            }
+                        })
+                    }
+
+                    await db.saveSessionBySessionID(session.id, session.device_key, true, undefined)
+
+                    const { name, arguments: args = {} } = params || {}
+
+                    if (name !== 'notify') {
+                        return new Response(JSON.stringify({
+                            'jsonrpc': '2.0',
+                            'id': id,
+                            'error': {
+                                'code': -32602,
+                                'message': `tool '${name}' not found: tool not found`,
+                            }
+                        }), {
+                            status: 200,
+                            headers: {
+                                'content-type': 'application/json',
+                            }
+                        })
+                    }
+
+                    const _deviceKey = session.device_key || args.device_key || ''
+                    if (!_deviceKey) {
+                        return new Response(JSON.stringify({
+                            'jsonrpc': '2.0',
+                            'id': id,
+                            'result': {
+                                'content': [
+                                    {
+                                        'type': 'text',
+                                        'text': 'device_key is required',
+                                    }
+                                ],
+                                'isError': true,
+                            }
+                        }), {
+                            status: 200,
+                            headers: {
+                                'content-type': 'application/json',
+                            }
+                        })
+                    }
+                    
+                    const parameters = { ...args, 'device_key': _deviceKey }
+                    const pushParams = Object.keys(parameters).reduce((obj, key) => {
+                        obj[key.toLowerCase()] = parameters[key]
+                        return obj
+                    }, {})
+
+                    const response = await this.push(pushParams)
+                    const responseBody = await response.json()
+
+                    if (response.status === 200) {
+                        return new Response(JSON.stringify({
+                            'jsonrpc': '2.0',
+                            'id': id,
+                            'result': {
+                                'content': [
+                                    {
+                                        'type': 'text',
+                                        'text': 'Notification sent successfully',
+                                    }
+                                ]
+                            }
+                        }), {
+                            status: 200,
+                            headers: {
+                                'content-type': 'application/json',
+                            }
+                        })
+                    }
+
+                    return new Response(JSON.stringify({
+                        'jsonrpc': '2.0',
+                        'id': id,
+                        'result': {
+                            'content': [
+                                {
+                                    'type': 'text',
+                                    'text': `Failed to send notification: ${responseBody.message}`,
+                                }
+                            ],
+                            'isError': true,
+                        }
+                    }), {
+                        status: 200,
+                        headers: {
+                            'content-type': 'application/json',
+                        }
+                    })
+
+                }
+                default: {
+                    return new Response(JSON.stringify({
+                        'jsonrpc': '2.0',
+                        'id': id || null,
+                        'error': {
+                            'code': -32601,
+                            'message': `Method not found: ${method}`,
+                        }
+                    }), {
+                        status: 200,
+                        headers: {
+                            'content-type': 'application/json',
+                        }
+                    })
+                }
+            }
+        }
     }
 }
 
 class APNs {
     constructor(db) {
+        this.TOPIC = 'me.fin.bark'
+        this.WATCH_TOPIC = 'me.fin.bark.watch'
+        this.APNS_HOST_NAME = 'api.push.apple.com'
+
         const generateAuthToken = async () => {
             const TOKEN_KEY = `
             -----BEGIN PRIVATE KEY-----
@@ -485,83 +995,216 @@ class APNs {
             }
 
             authToken = await generateAuthToken()
-            await db.saveAuthorizationToken(authToken, util.getTimestamp())
+            await db.saveAuthorizationToken(authToken)
 
             return authToken
         }
 
-        this.push = async (deviceToken, aps) => {
-            const TOPIC = 'me.fin.bark'
-            const APNS_HOST_NAME = 'api.push.apple.com'
+        this.push = async (deviceToken, headers, aps) => {
             const AUTHENTICATION_TOKEN = await getAuthToken()
-            const pushData = JSON.stringify(aps)
 
-            return await fetch(`https://${APNS_HOST_NAME}/3/device/${deviceToken}`, {
+            return await fetch(`https://${this.APNS_HOST_NAME}/3/device/${deviceToken}`, {
                 method: 'POST',
-                headers: {
-                    'apns-topic': TOPIC,
-                    'apns-expiration': util.getTimestamp() + 86400,
-                    'apns-push-type': 'alert',
+                headers: JSON.parse(JSON.stringify({
+                    'apns-topic': headers['apns-topic'] || this.TOPIC,
+                    'apns-id': headers['apns-id'] || undefined,
+                    'apns-collapse-id': headers['apns-collapse-id'] || undefined,
+                    'apns-priority': (headers['apns-priority'] > 0) ? headers['apns-priority'] : undefined,
+                    'apns-expiration': headers['apns-expiration'] || util.getTimestamp() + 86400,
+                    'apns-push-type': headers['apns-push-type'] || 'alert',
                     'authorization': `bearer ${AUTHENTICATION_TOKEN}`,
                     'content-type': 'application/json',
-                },
-                body: pushData,
+                })),
+                body: JSON.stringify(aps),
             })
         }
     }
 }
 
+let cachedAuthToken = {}
+let cachedDeviceInfo = {}
+let cachedMCPSession = {}
+
 class Database {
     constructor(env) {
         const db = env.database
+        const isDatabaseInitialized = env.DATABASE_INITIALIZED_FLAG
 
-        db.exec('CREATE TABLE IF NOT EXISTS `devices` (`id` INTEGER PRIMARY KEY, `key` VARCHAR(255) NOT NULL, `token` VARCHAR(255) NOT NULL, UNIQUE (`key`))')
-        db.exec('CREATE TABLE IF NOT EXISTS `authorization` (`id` INTEGER PRIMARY KEY, `token` VARCHAR(255) NOT NULL, `time` VARCHAR(255) NOT NULL)')
+        if (!isDatabaseInitialized) {
+            db.exec('CREATE TABLE IF NOT EXISTS `devices` (`id` INTEGER PRIMARY KEY, `key` VARCHAR(255) NOT NULL, `token` VARCHAR(255) NOT NULL, `device_type` VARCHAR(20) DEFAULT \'ios\', `updated_at` INTEGER DEFAULT 0, UNIQUE (`key`))')
+            try { db.exec('ALTER TABLE `devices` ADD COLUMN `device_type` VARCHAR(20) DEFAULT \'ios\'') } catch (error) {}
+            try { db.exec('ALTER TABLE `devices` ADD COLUMN `updated_at` INTEGER DEFAULT 0') } catch (error) {}
+            db.exec('CREATE TABLE IF NOT EXISTS `authorization` (`id` INTEGER PRIMARY KEY, `token` VARCHAR(255) NOT NULL, `time` VARCHAR(255) NOT NULL)')
+            db.exec('CREATE TABLE IF NOT EXISTS `sessions` (`id` VARCHAR(64) PRIMARY KEY, `device_key` VARCHAR(255), `initialized` INTEGER DEFAULT 0, `created_at` INTEGER NOT NULL, `last_seen` INTEGER NOT NULL)')
+        }
 
         this.countAll = async () => {
             const query = 'SELECT COUNT(*) as rowCount FROM `devices`'
             const result = await db.prepare(query).run()
-            
-            return (result.results[0] || {"rowCount": -1}).rowCount
+
+            return (result.results[0] || { 'rowCount': -1 }).rowCount
         }
 
         this.deviceTokenByKey = async (key) => {
-            const device_key = (key || '').replace(/[^a-zA-Z0-9]/g, '') || "_PLACE_HOLDER_"
-            const query = 'SELECT `token` FROM `devices` WHERE `key` = ?'
+            const device_key = (key || '').replace(/[^a-zA-Z0-9]/g, '') || '_PLACE_HOLDER_'
+
+            if (device_key && cachedDeviceInfo[device_key]) {
+                return cachedDeviceInfo[device_key]
+            }
+
+            const query = 'SELECT `token`, `device_type` FROM `devices` WHERE `key` = ?'
             const result = await db.prepare(query).bind(device_key).run()
 
-            return (result.results[0] || {}).token
+            if (result.results.length > 0) {
+                const deviceInfo = {
+                    'token': result.results[0].token,
+                    'type': result.results[0].device_type || 'ios',
+                }
+                
+                cachedDeviceInfo[device_key] = deviceInfo
+
+                return deviceInfo
+            }
+            
+            return undefined
         }
 
-        this.saveDeviceTokenByKey = async (key, token) => {
-            const device_token = (token || '').replace(/[^a-z0-9]/g, '') || "_PLACE_HOLDER_"
-            const query = 'INSERT OR REPLACE INTO `devices` (`key`, `token`) VALUES (?, ?)'
-            const result = await db.prepare(query).bind(key, device_token).run()
+        this.saveDeviceTokenByKey = async (key, token, deviceType) => {
+            const timestamp = util.getTimestamp()
+            const device_token = (token || '').replace(/[^a-z0-9]/g, '') || ''
+            const query = 'INSERT INTO `devices` (`key`, `token`, `device_type`, `updated_at`) VALUES (?, ?, ?, ?) ON CONFLICT(`key`) DO UPDATE SET `token` = EXCLUDED.`token`, `device_type` = EXCLUDED.`device_type`, `updated_at` = EXCLUDED.`updated_at`'
+            const result = await db.prepare(query).bind(key, device_token, deviceType, timestamp).run()
+
+            if (device_token === '') {
+                delete cachedDeviceInfo[key]
+            } else {
+                cachedDeviceInfo[key] = {
+                    'token': device_token,
+                    'type': deviceType,
+                }
+            }
+
+            return result
+        }
+
+        this.deleteDeviceByKey = async (key) => {
+            const device_key = (key || '').replace(/[^a-zA-Z0-9]/g, '') || '_PLACE_HOLDER_'
+            const query = 'DELETE FROM `devices` WHERE `key` = ?'
+            const result = await db.prepare(query).bind(device_key).run()
+
+            delete cachedDeviceInfo[device_key]
 
             return result
         }
 
         this.saveAuthorizationToken = async (token) => {
-            const query = 'INSERT OR REPLACE INTO `authorization` (`id`, `token`, `time`) VALUES (1, ?, ?)'
-            const result = await db.prepare(query).bind(token, util.getTimestamp()).run()
+            const timestamp = util.getTimestamp()
+            const query = 'INSERT INTO `authorization` (`id`, `token`, `time`) VALUES (1, ?, ?) ON CONFLICT(`id`) DO UPDATE SET `token` = EXCLUDED.`token`,`time` = EXCLUDED.`time`'
+            const result = await db.prepare(query).bind(token, timestamp).run()
+
+            cachedAuthToken = {
+                'token': token,
+                'timestamp': timestamp,
+            }
 
             return result
         }
 
         this.authorizationToken = async () => {
+            const timestamp = util.getTimestamp()
+            if (cachedAuthToken && (timestamp - cachedAuthToken.timestamp < 3000)) {
+                return cachedAuthToken.token
+            }
+
             const query = 'SELECT `token`, `time` FROM `authorization` WHERE `id` = 1'
             const result = await db.prepare(query).run()
-            
+
             if (result.results.length > 0) {
                 const tokenTime = parseInt(result.results[0].time)
-                const timeDifference = util.getTimestamp() - tokenTime
 
-                if (timeDifference <= 3000) {
+                if (timestamp - tokenTime <= 3000) {
+                    cachedAuthToken = {
+                        'token': result.results[0].token,
+                        'timestamp': tokenTime,
+                    }
+
                     return result.results[0].token
                 }
             }
 
             return undefined
+        }
+
+        this.sessionBySessionID = async (sessionId) => {
+            const timestamp = util.getTimestamp()
+
+            if (sessionId && cachedMCPSession[sessionId]) {
+                const session = cachedMCPSession[sessionId]
+                if (session.last_seen > timestamp - 3600 && session.created_at > timestamp - 86400) {
+                    return session
+                } else {
+                    delete cachedMCPSession[sessionId]
+                }
+            }
+
+            if (!sessionId) { return undefined }
+
+            const query = 'SELECT `id`, `device_key`, `initialized`, `created_at`, `last_seen` FROM `sessions` WHERE `id` = ? AND `last_seen` > ? AND `created_at` > ?'
+            const result = await db.prepare(query).bind(sessionId, timestamp - 3600, timestamp - 86400).run()
+
+            if (result.results.length > 0) {
+                cachedMCPSession[sessionId] = result.results[0]
+
+                return result.results[0]
+            }
+
+            return undefined
+        }
+
+        this.saveSessionBySessionID = async (sessionId, deviceKey, initialized, lastSeen) => {
+            const timestamp = util.getTimestamp()
+            const query = 'INSERT INTO `sessions` (`id`, `device_key`, `initialized`, `created_at`, `last_seen`) VALUES (?, ?, ?, ?, ?) ON CONFLICT(`id`) DO UPDATE SET `initialized` = EXCLUDED.`initialized`, `last_seen` = EXCLUDED.`last_seen`'
+            const result = await db.prepare(query).bind(sessionId, deviceKey || null, initialized ? 1 : 0, timestamp, lastSeen ?? timestamp).run()
+
+            if (cachedMCPSession[sessionId]) {
+                cachedMCPSession[sessionId].initialized = initialized ? 1 : 0
+                cachedMCPSession[sessionId].last_seen = lastSeen ?? timestamp
+            } else {
+                cachedMCPSession[sessionId] = {
+                    'id': sessionId,
+                    'device_key': deviceKey || null,
+                    'initialized': initialized ? 1 : 0,
+                    'created_at': timestamp,
+                    'last_seen': lastSeen ?? timestamp,
+                }
+            }
+
+            return result
+        }
+
+        this.deleteSessionBySessionID = async (sessionId) => {
+            const query = 'DELETE FROM `sessions` WHERE `id` = ?'
+            const result = await db.prepare(query).bind(sessionId).run()
+
+            delete cachedMCPSession[sessionId]
+
+            return result
+        }
+
+        this.cleanupExpiredSessions = async () => {
+            const timestamp = util.getTimestamp()
+
+            const query = 'DELETE FROM `sessions` WHERE `last_seen` < ? OR `created_at` < ?'
+            const result = await db.prepare(query).bind(timestamp - 3600, timestamp - 86400).run()
+
+            for (const id in cachedMCPSession) {
+                const session = cachedMCPSession[id]
+                if (session.last_seen < timestamp - 3600 || session.created_at < timestamp - 86400) {
+                    delete cachedMCPSession[id]
+                }
+            }
+
+            return result
         }
     }
 }
@@ -584,19 +1227,36 @@ class Util {
 
         this.newShortUUID = async () => {
             const uuid = crypto.randomUUID()
-            const hashBuffer = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(uuid))
+            const hashBuffer = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(uuid))
             const hashArray = Array.from(new Uint8Array(hashBuffer))
 
-            return btoa(String.fromCharCode(...hashArray)).replace(/[^a-zA-Z0-9]/g, '').slice(0, 22)
+            return btoa(String.fromCharCode(...hashArray)).replace(/[^a-zA-Z0-9]|[lIO01]/g, '').slice(0, 22)
         }
 
-        this.validateBasicAuth = (request) => {
-            if (basicAuth) {
-                const header = 'Basic ' + btoa(`${basicAuth}`)
-                const authHeader = request.headers.get('Authorization')
-                return header === authHeader
-            }
+        this.newMCPSessionUUID = async () => {
+            const uuid = crypto.randomUUID()
+            
+            return `mcp-session-${uuid}`
+        }
 
+        const constantTimeCompare = (a, b) => {
+            if (typeof a !== 'string' || typeof b !== 'string') { return false }
+            if (a.length !== b.length) { return false }
+            let result = 0
+            for (let i = 0; i < a.length; i++) {
+                result |= a.charCodeAt(i) ^ b.charCodeAt(i)
+            }
+            return result === 0
+        }
+
+        this.validateBasicAuth = (request, basicAuth) => {
+            if (basicAuth) {
+                const authHeader = request.headers.get('Authorization')
+                if (typeof authHeader !== 'string' || !authHeader.startsWith('Basic ')) { return false }
+                const received = authHeader.slice(6) // Remove 'Basic ' prefix
+                const expected = btoa(`${basicAuth}`)
+                return constantTimeCompare(received, expected)
+            }
             return true
         }
     }
